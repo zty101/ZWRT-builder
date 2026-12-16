@@ -15,18 +15,57 @@ on:
         description: "同时编译全部 kmod 模块并打包（适合自建 kmod 源）"
         type: boolean
         default: false
+  # 每天 20:00 UTC = 北京时间次日 04:00 触发；
+  # prepare 任务按"距 2026-12-16 的天数是否为偶数"实现严格每隔两天编译一次
+  schedule:
+    - cron: "0 20 * * *"
 
 permissions:
   contents: write
 
-concurrency:
-  group: build-${{ inputs.config_file }}
-  cancel-in-progress: false
-
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      configs: ${{ steps.set.outputs.configs }}
+      skip: ${{ steps.set.outputs.skip }}
+    steps:
+      - name: Decide configs & every-2-days gate
+        id: set
+        env:
+          EVENT: ${{ github.event_name }}
+          CONFIG_FILE: ${{ inputs.config_file }}
+        run: |
+          skip=false
+          if [ "$EVENT" = "schedule" ]; then
+            TODAY=$(TZ=Asia/Shanghai date +%F)
+            DAYS=$(( ( $(TZ=Asia/Shanghai date -d "$TODAY" +%s) - $(TZ=Asia/Shanghai date -d '2026-12-16' +%s) ) / 86400 ))
+            if [ $(( DAYS % 2 )) -ne 0 ]; then
+              skip=true
+              echo "今天($TODAY)距锚点 $DAYS 天(奇数)，跳过本次编译"
+            else
+              echo "今天($TODAY)距锚点 $DAYS 天(偶数)，编译全部机型"
+            fi
+            configs='["configs/f7005mv3.config","configs/g7615v1.config","configs/g7615av5.config"]'
+          else
+            configs=$(printf '["%s"]' "$CONFIG_FILE")
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "configs=$configs" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        config: ${{ fromJson(needs.prepare.outputs.configs) }}
+    concurrency:
+      group: build-${{ matrix.config }}
+      cancel-in-progress: false
     env:
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: file_macro,locale,time_macros
@@ -58,7 +97,7 @@ jobs:
       - name: Clone fxfall/ZWRT (next)
         id: zwrt
         env:
-          CONFIG_FILE: ${{ inputs.config_file || 'configs/g7615av5.config' }}
+          CONFIG_FILE: ${{ matrix.config }}
         run: |
           git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
           SHA=$(git -C zwrt rev-parse --short HEAD)
@@ -89,7 +128,7 @@ jobs:
 
       - name: Apply .config
         env:
-          CONFIG_FILE: ${{ inputs.config_file || 'configs/g7615av5.config' }}
+          CONFIG_FILE: ${{ matrix.config }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
@@ -141,6 +180,7 @@ jobs:
           name: "ZWRT ${{ steps.zwrt.outputs.device }} (${{ steps.zwrt.outputs.tag }})"
           body: |
             - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
-            - Config: `${{ inputs.config_file || 'configs/g7615av5.config' }}`
-            - Plugins: zte-mesh / upnp / zte-iptv / zte-sqm(NPU) / fwupdate
+            - Config: `${{ matrix.config }}`
+            - Trigger: `${{ github.event_name }}`
+            - Plugins: zte-mesh / upnp / zte-iptv / zte-sqm(NPU) / fwupdate / zte-pon / lumen / prism / flowproxy / zte-audit / dae / mcfast / lxc / themes
           files: release/*
