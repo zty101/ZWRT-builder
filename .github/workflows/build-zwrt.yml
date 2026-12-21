@@ -54,13 +54,7 @@ jobs:
             echo "上次编译: ${LAST_SHA:-（无）}"
 
             # 3) 防抖：本仓库是否已有其他运行中的 workflow run（避免与手动/进行中编译重叠）
-            RUNNING=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" "$API/$REPO/actions/runs?status=in_progress&per_page=100" | python3 -c "
-import sys,json
-me='${{ github.run_id }}'
-for r in json.load(sys.stdin).get('workflow_runs',[]):
-    if str(r['id'])!=me and r['status']=='in_progress':
-        print('1'); break
-")
+            RUNNING=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" "$API/$REPO/actions/runs?status=in_progress&per_page=100" | python3 -c "import sys,json; me='${{ github.run_id }}'; print('1' if any(str(r['id'])!=me and r['status']=='in_progress' for r in json.load(sys.stdin).get('workflow_runs',[])) else '')")
 
             if [ -n "$UPSTREAM_SHA" ] && [ "$UPSTREAM_SHA" != "$LAST_SHA" ] && [ -z "$RUNNING" ]; then
               BUILD=true
