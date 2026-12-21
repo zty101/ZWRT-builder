@@ -15,54 +15,76 @@ on:
         description: "同时编译全部 kmod 模块并打包（适合自建 kmod 源）"
         type: boolean
         default: false
-  # 每天 20:00 UTC = 北京时间次日 04:00 触发；
-  # prepare 任务按"距 2026-12-16 的天数是否为偶数"实现严格每隔两天编译一次
+  # 每小时整点检查一次上游 fxfall/ZWRT@next 是否有新提交，有更新才编译三台
   schedule:
-    - cron: "0 20 * * *"
+    - cron: "0 * * * *"
 
 permissions:
   contents: write
 
 jobs:
-  prepare:
+  check-upstream:
     runs-on: ubuntu-24.04
     outputs:
-      configs: ${{ steps.set.outputs.configs }}
-      skip: ${{ steps.set.outputs.skip }}
+      build: ${{ steps.check.outputs.build }}
+      configs: ${{ steps.check.outputs.configs }}
     steps:
-      - name: Decide configs & every-2-days gate
-        id: set
+      - name: Check upstream & decide
+        id: check
         env:
           EVENT: ${{ github.event_name }}
           CONFIG_FILE: ${{ inputs.config_file }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          skip=false
-          if [ "$EVENT" = "schedule" ]; then
-            TODAY=$(TZ=Asia/Shanghai date +%F)
-            DAYS=$(( ( $(TZ=Asia/Shanghai date -d "$TODAY" +%s) - $(TZ=Asia/Shanghai date -d '2026-12-16' +%s) ) / 86400 ))
-            if [ $(( DAYS % 2 )) -ne 0 ]; then
-              skip=true
-              echo "今天($TODAY)距锚点 $DAYS 天(奇数)，跳过本次编译"
-            else
-              echo "今天($TODAY)距锚点 $DAYS 天(偶数)，编译全部机型"
-            fi
-            configs='["configs/f7005mv3.config","configs/g7615v1.config","configs/g7615av5.config"]'
+          API="https://api.github.com/repos"
+          REPO="${{ github.repository }}"
+
+          # 1) 上游 next 最新 SHA
+          UPSTREAM_SHA=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" "$API/fxfall/ZWRT/commits/next" | python3 -c "import sys,json;print(json.load(sys.stdin)['sha'][:7])")
+          echo "上游 next: ${UPSTREAM_SHA}"
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            BUILD=true
+            CONFIGS=$(printf '["%s"]' "$CONFIG_FILE")
+            echo "手动触发，编译: $CONFIG_FILE"
           else
-            configs=$(printf '["%s"]' "$CONFIG_FILE")
+            # 2) 上次编译的 SHA（从最新 release tag 提取，格式 zwrt-YYYYMMDD-<sha7>-<device>）
+            LAST_TAG=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" "$API/$REPO/releases/latest" | python3 -c "import sys,json;print((json.load(sys.stdin).get('tag_name') or ''))")
+            LAST_SHA=$(printf '%s' "$LAST_TAG" | sed -nE 's/^zwrt-[0-9]{8}-([0-9a-f]{7})-.*$/\1/p')
+            echo "上次编译: ${LAST_SHA:-（无）}"
+
+            # 3) 防抖：本仓库是否已有其他运行中的 workflow run（避免与手动/进行中编译重叠）
+            RUNNING=$(curl -s -H "Authorization: token ${GITHUB_TOKEN}" "$API/$REPO/actions/runs?status=in_progress&per_page=100" | python3 -c "
+import sys,json
+me='${{ github.run_id }}'
+for r in json.load(sys.stdin).get('workflow_runs',[]):
+    if str(r['id'])!=me and r['status']=='in_progress':
+        print('1'); break
+")
+
+            if [ -n "$UPSTREAM_SHA" ] && [ "$UPSTREAM_SHA" != "$LAST_SHA" ] && [ -z "$RUNNING" ]; then
+              BUILD=true
+              echo "检测到上游更新 ${LAST_SHA:-空} -> ${UPSTREAM_SHA}，开始编译三台"
+            else
+              BUILD=false
+              echo "跳过：上游无更新 或 已有编译在运行"
+            fi
+            CONFIGS='["configs/f7005mv3.config","configs/g7615v1.config","configs/g7615av5.config"]'
           fi
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
-          echo "configs=$configs" >> "$GITHUB_OUTPUT"
+
+          echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
+          echo "configs=${CONFIGS}" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
+    needs: check-upstream
+    if: needs.check-upstream.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        config: ${{ fromJson(needs.prepare.outputs.configs) }}
+        config: ${{ fromJson(needs.check-upstream.outputs.configs) }}
     concurrency:
       group: build-${{ matrix.config }}
       cancel-in-progress: false
