@@ -183,9 +183,11 @@ jobs:
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
           mkdir -p release
-          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
-          if [ "${ALL_KMODS}" = "true" ] && [ -d zwrt/bin/targets/zte/zx279133/packages ]; then
-            tar -C zwrt/bin/targets/zte/zx279133 -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+          TARGET_DIR=$(find zwrt/bin/targets/zte -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          echo "target dir: ${TARGET_DIR}"
+          find "${TARGET_DIR}" -maxdepth 1 -type f -exec cp -v {} release/ \;
+          if [ "${ALL_KMODS}" = "true" ] && [ -d "${TARGET_DIR}/packages" ]; then
+            tar -C "${TARGET_DIR}" -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
           fi
           ls -lh release/
 
